@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from tqdm import tqdm
+
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 CONFIG_PATH = Path(__file__).with_name("config.toml")
 BATCH_SIZE = 1000
@@ -199,8 +201,9 @@ def run_scour(config: ScourConfig) -> dict:
 
     # Accumulate parsed files and flush every BATCH_SIZE rows; mark the run failed on error.
     try:
-        for entry in walk_files(
-            config.root_path, config.exclude_dir_names, config.exclude_paths, stats
+        for entry in tqdm(
+            walk_files(config.root_path, config.exclude_dir_names, config.exclude_paths, stats),
+            desc="scour", unit="file",
         ):
             record = parse_entry(entry, config.root_path)
             if record is None:
