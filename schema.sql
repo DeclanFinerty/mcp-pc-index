@@ -28,9 +28,10 @@ CREATE TABLE IF NOT EXISTS files (
 
 CREATE TABLE IF NOT EXISTS file_contents (
     file_id INTEGER PRIMARY KEY REFERENCES files(id),
-    extracted_text TEXT,
-    content_hash TEXT,
-    extraction_method TEXT,
+    extracted_text TEXT,               -- NULL if skipped
+    content_hash TEXT,                 -- SHA-256 of extracted text
+    extraction_method TEXT,            -- direct_read, unlimited_ocr, ocr_failed, python_docx, nbformat
+    skipped_reason TEXT,               -- NULL if extracted; else reason for no text
     extracted_at TEXT
 );
 
@@ -40,5 +41,8 @@ CREATE TABLE IF NOT EXISTS text_chunks (
     chunk_index INTEGER NOT NULL,
     chunk_text TEXT NOT NULL,
     token_count INTEGER,
+    -- embed.py (Phase 2 Step 3, libsql) adds two columns:
+    --   embedding       F32_BLOB(2560)  -- qwen3-embedding:4b vector
+    --   embedding_model TEXT            -- model that produced the vector
     FOREIGN KEY (file_id) REFERENCES files(id)
 );
