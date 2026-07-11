@@ -5,5 +5,11 @@ description = "Personal file indexing system with metadata catalog, text extract
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "libsql>=0.1.11",
+    "nbformat>=5.10.4",
+    "pdfplumber>=0.11.10",
     "plotly>=6.9.0",
+    "python-docx>=1.2.0",
+    "requests>=2.34.2",
+    "tqdm>=4.68.4",
 ]
