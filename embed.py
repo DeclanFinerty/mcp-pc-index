@@ -1,0 +1,186 @@
+"""Phase 2 Step 3: generate vector embeddings for text_chunks and search them."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import tomllib
+from pathlib import Path
+
+import libsql
+import requests
+from tqdm import tqdm
+
+CONFIG_PATH = Path(__file__).with_name("config.toml")
+EMBED_MODEL = "qwen3-embedding:4b"
+EMBED_DIM = 2560
+OLLAMA_URL = "http://localhost:11434/api/embed"
+BATCH_SIZE = 64
+
+log = logging.getLogger("embed")
+
+
+def resolve_db_path(config_path: Path, db_override: str | None) -> Path:
+    """Return the database path from --db, else config.toml's [scour].db_path."""
+    if db_override:
+        return Path(db_override).expanduser().resolve()
+    with open(config_path, "rb") as f:
+        data = tomllib.load(f)
+    db_path = Path(data["scour"]["db_path"])
+    if not db_path.is_absolute():
+        db_path = config_path.parent / db_path
+    return db_path
+
+
+def connect(db_path: Path):
+    return libsql.connect(str(db_path))
+
+
+def migrate(conn) -> None:
+    """Ensure text_chunks has embedding F32_BLOB(EMBED_DIM) and embedding_model columns.
+
+    Recreates the embedding column if its declared dimension differs from EMBED_DIM,
+    so switching to a model with a different vector size is a clean re-embed.
+    """
+    types = {r[1]: (r[2] or "") for r in conn.execute("PRAGMA table_info(text_chunks)").fetchall()}
+    want = f"F32_BLOB({EMBED_DIM})"
+    if "embedding" in types and want not in types["embedding"].upper().replace(" ", ""):
+        conn.execute("ALTER TABLE text_chunks DROP COLUMN embedding")
+        log.info("dropped embedding column (dimension changed to %d)", EMBED_DIM)
+        del types["embedding"]
+    if "embedding" not in types:
+        conn.execute(f"ALTER TABLE text_chunks ADD COLUMN embedding {want}")
+        log.info("added text_chunks.embedding %s", want)
+    if "embedding_model" not in types:
+        conn.execute("ALTER TABLE text_chunks ADD COLUMN embedding_model TEXT")
+        log.info("added text_chunks.embedding_model")
+    conn.commit()
+
+
+def embed_text(text: str) -> list[float]:
+    """Return the embedding vector for one text via the ollama REST API."""
+    return embed_batch([text])[0]
+
+
+def embed_batch(texts: list[str]) -> list[list[float]]:
+    """Return embeddings for a list of texts in one ollama request."""
+    resp = requests.post(OLLAMA_URL, json={"model": EMBED_MODEL, "input": texts}, timeout=300)
+    resp.raise_for_status()
+    return resp.json()["embeddings"]
+
+
+def vec_literal(embedding: list[float]) -> str:
+    """Serialize an embedding as the JSON string libsql's vector() expects."""
+    return json.dumps(embedding)
+
+
+def run_embed(conn) -> None:
+    """Embed every chunk whose embedding IS NULL in batches, committing per batch."""
+    rows = conn.execute(
+        "SELECT id, chunk_text, token_count FROM text_chunks WHERE embedding IS NULL"
+    ).fetchall()
+    total = len(rows)
+    total_tokens = sum(r[2] or 0 for r in rows)
+    log.info("embedding %d chunks (%d tokens) with %s (batch %d)",
+             total, total_tokens, EMBED_MODEL, BATCH_SIZE)
+    if not total:
+        return
+
+    done = 0
+    failed = 0
+    # Bar advances by tokens, not chunks, so the rate/ETA stay honest when chunk
+    # sizes vary widely (a few large code files hold most of the tokens).
+    with tqdm(total=total_tokens, unit="tok", unit_scale=True, desc="embed") as bar:
+        for offset in range(0, total, BATCH_SIZE):
+            batch = rows[offset : offset + BATCH_SIZE]
+            texts = [r[1] for r in batch]
+            try:
+                embeddings = embed_batch(texts)
+            except Exception as e:
+                log.warning("batch at %d failed (%s); retrying per-chunk", offset, e)
+                embeddings = []
+                for text in texts:
+                    try:
+                        embeddings.append(embed_text(text))
+                    except Exception:
+                        embeddings.append(None)
+            batch_tokens = 0
+            for (chunk_id, _text, token_count), embedding in zip(batch, embeddings):
+                batch_tokens += token_count or 0
+                if embedding is None:
+                    failed += 1
+                    continue
+                conn.execute(
+                    "UPDATE text_chunks SET embedding = vector(?), embedding_model = ? WHERE id = ?",
+                    (vec_literal(embedding), EMBED_MODEL, chunk_id),
+                )
+                done += 1
+            conn.commit()
+            bar.update(batch_tokens)
+            bar.set_postfix(chunks=f"{done:,}/{total:,}", failed=failed)
+    log.info("embedded %d chunks (%d failed)", done, failed)
+
+
+def search(conn, query: str, limit: int = 10) -> None:
+    """Embed a query and print the nearest chunks by cosine distance."""
+    embedding = embed_text(query)
+    rows = conn.execute(
+        "SELECT tc.chunk_text, f.full_path, f.filename, "
+        "       vector_distance_cos(tc.embedding, vector(?)) AS distance "
+        "FROM text_chunks tc JOIN files f ON tc.file_id = f.id "
+        "WHERE tc.embedding IS NOT NULL ORDER BY distance ASC LIMIT ?",
+        (vec_literal(embedding), limit),
+    ).fetchall()
+    print(f'\n=== "{query}" ===')
+    for text, path, name, distance in rows:
+        preview = " ".join(text.split())[:140]
+        print(f"  {distance:.4f}  {name}\n           {path}\n           {preview}")
+
+
+def print_stats(conn) -> None:
+    """Print embedding coverage overall and by extension."""
+    total = conn.execute("SELECT count(*) FROM text_chunks").fetchone()[0]
+    embedded = conn.execute(
+        "SELECT count(*) FROM text_chunks WHERE embedding IS NOT NULL"
+    ).fetchone()[0]
+    print(f"\n=== embedding stats ===\nEmbedded: {embedded:,} / {total:,} chunks")
+    print("\nCoverage by extension:")
+    for ext, done, tot in conn.execute(
+        "SELECT f.extension, "
+        "       sum(CASE WHEN tc.embedding IS NOT NULL THEN 1 ELSE 0 END) done, count(*) tot "
+        "FROM text_chunks tc JOIN files f ON f.id = tc.file_id "
+        "GROUP BY f.extension ORDER BY tot DESC LIMIT 15"
+    ):
+        print(f"  {ext!s:<10} {done or 0:>6,} / {tot:>6,}")
+
+
+def main() -> None:
+    """CLI entry point for embedding and semantic search."""
+    parser = argparse.ArgumentParser(description="Phase 2 embedding generation and search.")
+    parser.add_argument("--search", metavar="QUERY", help="Run a semantic search")
+    parser.add_argument("--stats", action="store_true", help="Print coverage stats")
+    parser.add_argument("--db", help="Override db_path from config.toml")
+    parser.add_argument("--config", type=Path, default=CONFIG_PATH)
+    args = parser.parse_args()
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+    db_path = resolve_db_path(args.config, args.db)
+    if not db_path.exists():
+        raise SystemExit(f"database not found: {db_path} (run scour.py first)")
+
+    conn = connect(db_path)
+    migrate(conn)
+
+    if args.stats:
+        print_stats(conn)
+    elif args.search:
+        search(conn, args.search)
+    else:
+        run_embed(conn)
+        print_stats(conn)
+
+
+if __name__ == "__main__":
+    main()
