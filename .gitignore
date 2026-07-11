@@ -1,0 +1,22 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# SQLite database
+computer_index.db
+computer_index.db-wal
+computer_index.db-shm
+
+# Generated report (contains private file paths)
+report.html
+
+# extra
+CLAUDE.md
+/prompts

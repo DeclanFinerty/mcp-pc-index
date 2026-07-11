@@ -1,0 +1,9 @@
+[project]
+name = "computer-index"
+version = "0.1.0"
+description = "Personal file indexing system with metadata catalog, text extraction, and semantic search."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "plotly>=6.9.0",
+]

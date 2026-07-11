@@ -1,0 +1,22 @@
+[scour]
+root_path = "/home/Declan"
+db_path = "computer_index.db"
+
+[scour.exclude_dirs]
+names = [
+    ".git", "node_modules", "__pycache__", ".venv", "venv", ".env",
+    "target", "build", "dist", ".cache", ".tox", ".mypy_cache",
+    ".pytest_cache", ".ruff_cache", "__pypackages__", ".eggs",
+    ".npm", ".cargo", ".rustup",
+    ".ollama", ".crawl", "builds",
+    "CacheStorage", "Service Worker", "Cache", "GPUCache",
+    "ShaderCache", "GrShaderCache", "WebStorage",
+]
+paths = [
+    # Paths to skip, relative to root_path
+    ".local/share/Trash",
+    ".config/chromium",
+    ".config/Code",
+    ".local/share/baloo",
+    ".vscode/extensions",
+]
