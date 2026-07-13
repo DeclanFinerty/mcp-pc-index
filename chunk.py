@@ -16,9 +16,9 @@ from tqdm import tqdm
 CONFIG_PATH = Path(__file__).with_name("config.toml")
 BATCH_SIZE = 500
 
-TARGET_CHARS = 2000     # ~500 tokens
-OVERLAP_CHARS = 200     # ~50 tokens
-MIN_CHARS = 200         # ~50 tokens
+TARGET_CHARS = 4000     # ~1000 tokens
+OVERLAP_CHARS = 400     # ~100 tokens
+MIN_CHARS = 400         # ~100 tokens
 MAX_CODE_CHARS = 128000  # ~32K tokens
 
 # Prose-like documents are chunked structurally; everything else is whole-file.
@@ -60,8 +60,23 @@ def split_headers(text: str) -> list[str]:
     return sections
 
 
+def split_words(text: str, target: int) -> list[str]:
+    """Pack whitespace-separated words into <=target pieces, never splitting a word."""
+    pieces: list[str] = []
+    current = ""
+    for word in text.split():
+        if current and len(current) + 1 + len(word) > target:
+            pieces.append(current)
+            current = word
+        else:
+            current = f"{current} {word}" if current else word
+    if current:
+        pieces.append(current)
+    return pieces
+
+
 def atomize(text: str, target: int) -> list[str]:
-    """Break text into units no larger than target: headers → paragraphs → sentences."""
+    """Break text into units no larger than target: headers → paragraphs → sentences → words."""
     units: list[str] = []
     for section in split_headers(text):
         if len(section) <= target:
@@ -75,26 +90,41 @@ def atomize(text: str, target: int) -> list[str]:
                 if len(sentence) <= target:
                     units.append(sentence)
                 else:
-                    for i in range(0, len(sentence), target):
-                        units.append(sentence[i : i + target])
+                    # Over-target sentence: split below it on word boundaries,
+                    # never mid-word.
+                    units.extend(split_words(sentence, target))
     return [u for u in (unit.strip() for unit in units) if u]
 
 
 def pack(units: list[str], target: int, overlap: int, min_size: int) -> list[str]:
-    """Greedily pack units into ~target chunks with char overlap; merge a tiny tail."""
+    """Combine units into <=target chunks, ending each on a unit boundary.
+
+    Overlap carries whole trailing units (never a mid-sentence character slice),
+    up to `overlap` chars, so each chunk's leading overlap begins on a sentence
+    (or coarser) boundary.
+    """
+    sep = "\n"
     chunks: list[str] = []
-    current = ""
+    current: list[str] = []
+    current_len = 0
     for unit in units:
-        if current and len(current) + 1 + len(unit) > target:
-            chunks.append(current)
-            tail = current[-overlap:] if overlap else ""
-            current = f"{tail}\n{unit}".strip() if tail else unit
-        else:
-            current = f"{current}\n{unit}".strip() if current else unit
+        if current and current_len + len(sep) + len(unit) > target:
+            chunks.append(sep.join(current))
+            carry: list[str] = []
+            carry_len = 0
+            for prev in reversed(current):
+                if carry_len + len(prev) > overlap:
+                    break
+                carry.insert(0, prev)
+                carry_len += len(prev) + len(sep)
+            current = carry
+            current_len = carry_len
+        current.append(unit)
+        current_len += len(unit) + len(sep)
     if current:
-        chunks.append(current)
+        chunks.append(sep.join(current))
     if len(chunks) >= 2 and len(chunks[-1]) < min_size:
-        chunks[-2] = f"{chunks[-2]}\n{chunks[-1]}"
+        chunks[-2] = sep.join((chunks[-2], chunks[-1]))
         chunks.pop()
     return chunks
 
