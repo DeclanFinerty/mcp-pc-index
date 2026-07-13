@@ -16,8 +16,8 @@ say() { printf '\n=== %s | %s ===\n' "$(date '+%H:%M:%S')" "$*" | tee -a "$LOG";
 
 say "start — logging to $LOG"
 
-say "step 1/4: Tier 2 PDF OCR (re-extract all)"
-uv run --extra ocr extract.py --tier 2 --reextract 2>&1 | tee -a "$LOG"
+say "step 1/4: Tier 2 PDF OCR (incremental — resumable; re-run to continue after a stop)"
+uv run --extra ocr extract.py --tier 2 2>&1 | tee -a "$LOG"
 
 say "step 2/4: chunk new OCR content"
 uv run chunk.py 2>&1 | tee -a "$LOG"
