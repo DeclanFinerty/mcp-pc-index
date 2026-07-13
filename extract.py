@@ -5,7 +5,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import logging
+import os
+import re
 import sqlite3
+import tempfile
 import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,13 +19,25 @@ CONFIG_PATH = Path(__file__).with_name("config.toml")
 BATCH_SIZE = 100
 DATA_THRESHOLD_BYTES = 100 * 1024
 BINARY_RATIO = 0.20
+MIN_CONTENT_CHARS = 4  # stripped content below this can't form a token; skip as empty
+TABULAR_DELIMS = (",", "\t", ";")  # delimiters that mark CSV/TSV-style data files
+
+# Tier 2 PDF OCR (Unlimited-OCR). Requires the 'ocr' extra (torch, transformers, pymupdf, ...).
+OCR_MODEL = "baidu/Unlimited-OCR"
+PDF_RENDER_DPI = 150          # page -> image resolution for the OCR model
+OCR_IMAGE_SIZE = 1024
+OCR_BASE_SIZE = 1024
+OCR_MAX_LENGTH = 32768        # drop to 16384 if VRAM is tight on very large pages
+GROUNDING_DET_RE = re.compile(r"<\|det\|>.*?<\|/det\|>", re.DOTALL)
+GROUNDING_REF_RE = re.compile(r"<\|ref\|>(.*?)<\|/ref\|>", re.DOTALL)
+IMAGE_REF_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")  # markdown image placeholders
 
 # Tier 1 direct-read extensions (stored lowercase, without the dot).
 CODE_EXTS = set(
     "py rs go ts js tsx jsx c cpp h hpp sh bash zsh sql tcl lua r pl rb java kt "
     "swift zig nim toml yaml yml ini cfg conf makefile dockerfile cmake".split()
 )
-DOC_EXTS = set("md txt rst tex adoc org log".split())
+DOC_EXTS = set("md txt rst tex adoc org".split())
 DATA_EXTS = set("json xml html css scss sass less graphql proto svg csv tsv".split())
 DIRECT_READ_EXTS = CODE_EXTS | DOC_EXTS | DATA_EXTS
 # Only these data types are size-gated; the rest are always extracted.
@@ -82,6 +97,24 @@ def is_binary(text: str) -> bool:
     return nontext / len(text) > BINARY_RATIO
 
 
+def is_empty_content(text: str | None) -> bool:
+    """True when extracted text is missing, whitespace-only, or too short for a token."""
+    return not text or len(text.strip()) < MIN_CONTENT_CHARS
+
+
+def looks_tabular(text: str) -> bool:
+    """True when the sampled lines are consistently delimited (CSV/TSV-style data)."""
+    lines = [ln for ln in text.splitlines() if ln.strip()][:30]
+    if len(lines) < 5:
+        return False
+    for delim in TABULAR_DELIMS:
+        counts = [ln.count(delim) + 1 for ln in lines]
+        common = max(set(counts), key=counts.count)
+        if common >= 3 and counts.count(common) >= 0.8 * len(lines):
+            return True
+    return False
+
+
 def extract_direct(path: str, ext: str, size_bytes: int) -> tuple[str | None, str | None, str | None]:
     """Return (text, method, skipped_reason) for one direct-read file."""
     if ext in THRESHOLD_EXTS and size_bytes > DATA_THRESHOLD_BYTES:
@@ -96,6 +129,8 @@ def extract_direct(path: str, ext: str, size_bytes: int) -> tuple[str | None, st
         return None, None, f"read_error: {e}"
     if is_binary(text):
         return None, None, "binary_detected"
+    if size_bytes > DATA_THRESHOLD_BYTES and looks_tabular(text):
+        return None, None, "data_file_tabular"
     return text, "direct_read", None
 
 
@@ -111,7 +146,9 @@ def extract_docx(path: str) -> tuple[str | None, str | None, str | None]:
         return None, None, "permission_denied"
     except Exception as e:
         return None, None, f"docx_error: {e}"
-    text = "\n".join(p.text for p in document.paragraphs)
+    # Join on blank lines so paragraphs are real structural boundaries for the chunker.
+    paragraphs = [p.text for p in document.paragraphs if p.text.strip()]
+    text = "\n\n".join(paragraphs)
     return text, "python_docx", None
 
 
@@ -177,6 +214,8 @@ def run_tier1(conn: sqlite3.Connection, run_id: int, reextract: bool, dry_run: b
     batch: list[tuple] = []
     for file_id, path, ext, size in tqdm(rows, desc="extract tier1", unit="file"):
         text, method, reason = extract_direct(path, ext, size)
+        if reason is None and is_empty_content(text):
+            text, method, reason = None, None, "empty_content"
         if reason:
             counts[reason] = counts.get(reason, 0) + 1
         else:
@@ -228,6 +267,8 @@ def run_tier3(conn: sqlite3.Connection, run_id: int, reextract: bool, dry_run: b
     batch: list[tuple] = []
     for file_id, path, ext in tqdm(rows, desc="extract tier3", unit="file"):
         text, method, reason = extract_structured(path, ext)
+        if reason is None and is_empty_content(text):
+            text, method, reason = None, None, "empty_content"
         counts["extracted" if not reason else reason] = (
             counts.get("extracted" if not reason else reason, 0) + 1
         )
@@ -245,6 +286,149 @@ def run_tier3(conn: sqlite3.Connection, run_id: int, reextract: bool, dry_run: b
     log.info("Tier 3 done: %d extracted, %d skipped", extracted, sum(counts.values()))
     for reason, n in sorted(counts.items()):
         log.info("  skipped %s: %d", reason, n)
+
+
+# --------------------------------------------------------------------------- #
+# Tier 2: PDFs via Unlimited-OCR
+# --------------------------------------------------------------------------- #
+def strip_grounding(text: str) -> str:
+    """Remove <|det|> boxes, unwrap <|ref|> spans, drop <PAGE> separators and image refs."""
+    text = GROUNDING_DET_RE.sub("", text)
+    text = GROUNDING_REF_RE.sub(r"\1", text)
+    text = text.replace("<PAGE>", "")   # the model inserts these between pages
+    text = IMAGE_REF_RE.sub("", text)   # ![](images/page_0_0.jpg) point at temp files
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def render_pdf_to_images(pdf_path: str, out_dir: str) -> list[str]:
+    """Render each PDF page to a PNG (via pymupdf) and return the image paths in order."""
+    import fitz  # pymupdf
+
+    doc = fitz.open(pdf_path)
+    images = []
+    try:
+        for i in range(len(doc)):
+            pix = doc.load_page(i).get_pixmap(dpi=PDF_RENDER_DPI)
+            img_path = os.path.join(out_dir, f"page_{i:04d}.png")
+            pix.save(img_path)
+            images.append(img_path)
+    finally:
+        doc.close()
+    return images
+
+
+def load_ocr_model():
+    """Load the Unlimited-OCR model and tokenizer onto the GPU."""
+    import torch
+    from transformers import AutoModel, AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(OCR_MODEL, trust_remote_code=True)
+    model = AutoModel.from_pretrained(
+        OCR_MODEL, trust_remote_code=True, use_safetensors=True, torch_dtype=torch.bfloat16
+    ).eval().cuda()
+    return model, tokenizer
+
+
+def read_ocr_output(out_dir: str) -> str:
+    """Read the markdown the model saved.
+
+    infer() writes it to {output_path}/result.md (confirmed in
+    modeling_unlimitedocr.py); the file is the reliable source since the return
+    value isn't always the full text.
+    """
+    result_md = os.path.join(out_dir, "result.md")
+    if os.path.exists(result_md):
+        return Path(result_md).read_text(encoding="utf-8", errors="replace")
+    return ""
+
+
+def ocr_pdf(model, tokenizer, pdf_path: str) -> str | None:
+    """OCR one PDF to markdown, one page per infer() call.
+
+    Per-page inference keeps peak VRAM flat regardless of page count; the
+    multi-page single-pass path OOM'd on the 8 GB card even for short PDFs.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        images = render_pdf_to_images(pdf_path, tmp)
+        if not images:
+            return None
+        out_dir = os.path.join(tmp, "out")
+        os.makedirs(out_dir, exist_ok=True)
+
+        parts = []
+        for idx, image in enumerate(images):
+            page_out = os.path.join(out_dir, f"p{idx:04d}")
+            os.makedirs(page_out, exist_ok=True)
+            result = model.infer(
+                tokenizer,
+                prompt="<image>document parsing.",
+                image_file=image,
+                output_path=page_out,
+                base_size=OCR_BASE_SIZE, image_size=OCR_IMAGE_SIZE, crop_mode=False,
+                max_length=OCR_MAX_LENGTH,
+                no_repeat_ngram_size=35, ngram_window=128,
+                save_results=True,
+            )
+            parts.append(result if isinstance(result, str) and result.strip()
+                         else read_ocr_output(page_out))
+        text = "\n\n".join(p for p in parts if p)
+
+        text = strip_grounding(text or "")
+        return text or None
+
+
+def run_tier2(conn: sqlite3.Connection, run_id: int, reextract: bool, dry_run: bool) -> None:
+    """Extract PDF text via Unlimited-OCR into file_contents. No fallback: failures are recorded."""
+    sql = (
+        "SELECT f.id, f.full_path FROM files f "
+        "LEFT JOIN file_contents fc ON fc.file_id = f.id "
+        "WHERE f.scour_run_id = ? AND f.extension = 'pdf'"
+    )
+    if not reextract:
+        sql += " AND fc.file_id IS NULL"
+    rows = conn.execute(sql, (run_id,)).fetchall()
+    log.info("Tier 2: %d PDF(s)", len(rows))
+    if dry_run:
+        print(f"  dry-run: {len(rows):,} PDFs would be OCR'd")
+        return
+    if not rows:
+        return
+
+    # Set before the first torch import so the CUDA allocator picks it up:
+    # expandable segments cut fragmentation OOMs on the 8 GB card.
+    os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    try:
+        import torch
+    except ImportError as e:
+        log.warning("Tier 2 (PDF OCR) needs the 'ocr' extra (uv sync --extra ocr): %s", e)
+        return
+
+    model, tokenizer = load_ocr_model()
+    extracted = failed = 0
+    try:
+        for file_id, path in tqdm(rows, desc="extract tier2 (OCR)", unit="pdf"):
+            try:
+                text = ocr_pdf(model, tokenizer, path)
+                if text:
+                    method, reason = "unlimited_ocr", None
+                    extracted += 1
+                else:
+                    text, method, reason = None, "ocr_failed", "empty_ocr_output"
+                    failed += 1
+            except Exception as e:
+                text, method, reason = None, "ocr_failed", f"ocr_error: {e}"
+                failed += 1
+                log.warning("OCR failed on %s: %s", os.path.basename(path), e)
+            content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest() if text else None
+            conn.execute(INSERT_SQL, (file_id, text, content_hash, method, reason, now_iso()))
+            conn.commit()                 # per-file: PDFs are large, don't lose progress
+            torch.cuda.empty_cache()      # return freed VRAM to the allocator between docs
+    finally:
+        del model
+        torch.cuda.empty_cache()
+    log.info("Tier 2 done: %d extracted, %d failed", extracted, failed)
 
 
 def validate_tier1(conn: sqlite3.Connection, run_id: int) -> None:
@@ -315,10 +499,10 @@ def main() -> None:
             run_tier1(conn, run_id, args.reextract, args.dry_run)
             if not args.dry_run:
                 validate_tier1(conn, run_id)
+        elif tier == 2:
+            run_tier2(conn, run_id, args.reextract, args.dry_run)
         elif tier == 3:
             run_tier3(conn, run_id, args.reextract, args.dry_run)
-        else:
-            log.warning("Tier %d (PDF OCR) not implemented yet", tier)
 
     conn.close()
 

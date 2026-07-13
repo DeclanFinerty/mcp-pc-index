@@ -13,3 +13,19 @@ dependencies = [
     "requests>=2.34.2",
     "tqdm>=4.68.4",
 ]
+
+# Tier 2 PDF OCR (Unlimited-OCR). Heavy and GPU-specific — install separately:
+#   uv sync --extra ocr
+[project.optional-dependencies]
+ocr = [
+    "torch==2.10.0",
+    "torchvision==0.25.0",
+    "transformers==4.57.1",   # newer transformers drops is_torch_fx_available that the model needs
+    "pillow>=12.2.0",         # bumped from the tested 12.1.1 to satisfy pdfplumber; API-compatible
+    "matplotlib==3.10.8",
+    "einops==0.8.2",
+    "addict==2.4.0",
+    "easydict==1.13",
+    "pymupdf==1.27.2.2",
+    "psutil==7.2.2",
+]
