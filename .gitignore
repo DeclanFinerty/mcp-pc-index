@@ -21,3 +21,6 @@ report.html
 CLAUDE.md
 /prompts
 TODO.md
+
+# overnight pipeline logs
+overnight_*.log
