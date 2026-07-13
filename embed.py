@@ -17,6 +17,7 @@ EMBED_MODEL = "qwen3-embedding:4b"
 EMBED_DIM = 2560
 OLLAMA_URL = "http://localhost:11434/api/embed"
 BATCH_SIZE = 64
+INDEX_NAME = "idx_chunks_vec"
 
 log = logging.getLogger("embed")
 
@@ -122,16 +123,48 @@ def run_embed(conn) -> None:
     log.info("embedded %d chunks (%d failed)", done, failed)
 
 
+def has_vector_index(conn) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", (INDEX_NAME,)
+    ).fetchone() is not None
+
+
+def build_index(conn) -> None:
+    """Build the DiskANN vector index on text_chunks.embedding for fast ANN search.
+
+    Run after embedding completes; queries then use vector_top_k(). Rebuilds
+    (drop + create) so re-running after adding new embeddings gives a full index.
+    """
+    conn.execute(f"DROP INDEX IF EXISTS {INDEX_NAME}")
+    conn.execute(f"CREATE INDEX {INDEX_NAME} ON text_chunks(libsql_vector_idx(embedding))")
+    conn.commit()
+    log.info("built vector index %s", INDEX_NAME)
+
+
 def search(conn, query: str, limit: int = 10) -> None:
-    """Embed a query and print the nearest chunks by cosine distance."""
-    embedding = embed_text(query)
-    rows = conn.execute(
-        "SELECT tc.chunk_text, f.full_path, f.filename, "
-        "       vector_distance_cos(tc.embedding, vector(?)) AS distance "
-        "FROM text_chunks tc JOIN files f ON tc.file_id = f.id "
-        "WHERE tc.embedding IS NOT NULL ORDER BY distance ASC LIMIT ?",
-        (vec_literal(embedding), limit),
-    ).fetchall()
+    """Embed a query and print the nearest chunks by cosine distance.
+
+    Uses the DiskANN index (vector_top_k) when it exists, else a full scan.
+    """
+    q = vec_literal(embed_text(query))
+    if has_vector_index(conn):
+        rows = conn.execute(
+            "SELECT tc.chunk_text, f.full_path, f.filename, "
+            "       vector_distance_cos(tc.embedding, vector(?)) AS distance "
+            f"FROM vector_top_k('{INDEX_NAME}', vector(?), ?) v "
+            "JOIN text_chunks tc ON tc.id = v.id "
+            "JOIN files f ON f.id = tc.file_id "
+            "ORDER BY distance ASC",
+            (q, q, limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT tc.chunk_text, f.full_path, f.filename, "
+            "       vector_distance_cos(tc.embedding, vector(?)) AS distance "
+            "FROM text_chunks tc JOIN files f ON tc.file_id = f.id "
+            "WHERE tc.embedding IS NOT NULL ORDER BY distance ASC LIMIT ?",
+            (q, limit),
+        ).fetchall()
     print(f'\n=== "{query}" ===')
     for text, path, name, distance in rows:
         preview = " ".join(text.split())[:140]
@@ -146,12 +179,13 @@ def print_stats(conn) -> None:
     ).fetchone()[0]
     print(f"\n=== embedding stats ===\nEmbedded: {embedded:,} / {total:,} chunks")
     print("\nCoverage by extension:")
-    for ext, done, tot in conn.execute(
+    rows = conn.execute(
         "SELECT f.extension, "
         "       sum(CASE WHEN tc.embedding IS NOT NULL THEN 1 ELSE 0 END) done, count(*) tot "
         "FROM text_chunks tc JOIN files f ON f.id = tc.file_id "
         "GROUP BY f.extension ORDER BY tot DESC LIMIT 15"
-    ):
+    ).fetchall()
+    for ext, done, tot in rows:
         print(f"  {ext!s:<10} {done or 0:>6,} / {tot:>6,}")
 
 
@@ -159,6 +193,10 @@ def main() -> None:
     """CLI entry point for embedding and semantic search."""
     parser = argparse.ArgumentParser(description="Phase 2 embedding generation and search.")
     parser.add_argument("--search", metavar="QUERY", help="Run a semantic search")
+    parser.add_argument("--build-index", action="store_true",
+                        help="Build the DiskANN vector index (run once after embedding)")
+    parser.add_argument("--reembed", action="store_true",
+                        help="Clear all embeddings and re-embed every chunk (e.g. after a model change)")
     parser.add_argument("--stats", action="store_true", help="Print coverage stats")
     parser.add_argument("--db", help="Override db_path from config.toml")
     parser.add_argument("--config", type=Path, default=CONFIG_PATH)
@@ -177,7 +215,13 @@ def main() -> None:
         print_stats(conn)
     elif args.search:
         search(conn, args.search)
+    elif args.build_index:
+        build_index(conn)
     else:
+        if args.reembed:
+            conn.execute("UPDATE text_chunks SET embedding = NULL, embedding_model = NULL")
+            conn.commit()
+            log.info("cleared all embeddings for a full re-embed")
         run_embed(conn)
         print_stats(conn)
 
