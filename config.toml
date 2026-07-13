@@ -3,7 +3,9 @@ root_path = "/home/Declan"
 db_path = "computer_index.db"
 
 [scour.exclude_dirs]
+# Directory names skipped anywhere in the tree (exact match, case-sensitive).
 names = [
+    # build artifacts, package caches, tool caches
     ".git", "node_modules", "__pycache__", ".venv", "venv", ".env",
     "target", "build", "dist", ".cache", ".tox", ".mypy_cache",
     ".pytest_cache", ".ruff_cache", "__pypackages__", ".eggs",
@@ -11,12 +13,12 @@ names = [
     ".ollama", ".crawl", "builds",
     "CacheStorage", "Service Worker", "Cache", "GPUCache",
     "ShaderCache", "GrShaderCache", "WebStorage",
+    # application-data dot-directories (internals, not knowledge). .hermes is
+    # intentionally NOT excluded — it holds skills worth indexing.
+    ".config", ".local", ".nvm", ".claude", ".mozilla", ".thunderbird",
+    ".gnupg", ".ssh", ".pki", ".edge", ".var",
+    ".vscode", ".vscode-oss", ".vscode-R",
 ]
 paths = [
-    # Paths to skip, relative to root_path
-    ".local/share/Trash",
-    ".config/chromium",
-    ".config/Code",
-    ".local/share/baloo",
-    ".vscode/extensions",
+    # Specific subpaths to skip, relative to root_path.
 ]
