@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import io
 import logging
 import os
 import re
@@ -31,6 +33,15 @@ OCR_MAX_LENGTH = 32768        # drop to 16384 if VRAM is tight on very large pag
 GROUNDING_DET_RE = re.compile(r"<\|det\|>.*?<\|/det\|>", re.DOTALL)
 GROUNDING_REF_RE = re.compile(r"<\|ref\|>(.*?)<\|/ref\|>", re.DOTALL)
 IMAGE_REF_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")  # markdown image placeholders
+
+# The model prints each block as "<|det|>LABEL [x1,y1,x2,y2]<|/det|>CONTENT".
+# Parsing the grounded output (not result.md, which flattens labels away) lets
+# us map headings to markdown and drop per-page noise.
+GROUNDING_BLOCK_RE = re.compile(
+    r"<\|det\|>\s*(?P<label>\w+)[^<]*?<\|/det\|>(?P<body>.*?)(?=<\|det\|>|$)", re.DOTALL
+)
+OCR_DROP_LABELS = {"page_number", "footer", "header", "image"}  # running heads/footers, empty boxes
+OCR_HEADING_LABELS = {"title"}
 
 # Tier 1 direct-read extensions (stored lowercase, without the dot).
 CODE_EXTS = set(
@@ -330,17 +341,46 @@ def load_ocr_model():
     return model, tokenizer
 
 
-def read_ocr_output(out_dir: str) -> str:
-    """Read the markdown the model saved.
+def grounded_to_markdown(raw: str) -> str:
+    """Build clean markdown from the model's grounded output.
 
-    infer() writes it to {output_path}/result.md (confirmed in
-    modeling_unlimitedocr.py); the file is the reliable source since the return
-    value isn't always the full text.
+    Maps title blocks to markdown headings, drops per-page noise (running
+    headers, footers, page numbers, empty image boxes), keeps text, equations
+    and captions. Falls back to strip_grounding when no grounded blocks appear.
     """
-    result_md = os.path.join(out_dir, "result.md")
-    if os.path.exists(result_md):
-        return Path(result_md).read_text(encoding="utf-8", errors="replace")
-    return ""
+    blocks = list(GROUNDING_BLOCK_RE.finditer(raw))
+    if not blocks:
+        return strip_grounding(raw)
+    parts = []
+    for m in blocks:
+        label = m.group("label").lower()
+        body = m.group("body").strip()
+        if not body or label in OCR_DROP_LABELS:
+            continue
+        parts.append(f"## {body}" if label in OCR_HEADING_LABELS else body)
+    return strip_grounding("\n\n".join(parts))
+
+
+def ocr_page(model, tokenizer, image_path: str, scratch: str) -> str:
+    """OCR one page image and return clean markdown.
+
+    infer() returns None and prints the grounded text to stdout, so we capture
+    stdout and parse it. save_results=False skips the per-page result.md/jpg
+    writes we no longer read.
+    """
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        model.infer(
+            tokenizer,
+            prompt="<image>document parsing.",
+            image_file=image_path,
+            output_path=scratch,
+            base_size=OCR_BASE_SIZE, image_size=OCR_IMAGE_SIZE, crop_mode=False,
+            max_length=OCR_MAX_LENGTH,
+            no_repeat_ngram_size=35, ngram_window=128,
+            save_results=False,
+        )
+    return grounded_to_markdown(buf.getvalue())
 
 
 def ocr_pdf(model, tokenizer, pdf_path: str) -> str | None:
@@ -353,28 +393,8 @@ def ocr_pdf(model, tokenizer, pdf_path: str) -> str | None:
         images = render_pdf_to_images(pdf_path, tmp)
         if not images:
             return None
-        out_dir = os.path.join(tmp, "out")
-        os.makedirs(out_dir, exist_ok=True)
-
-        parts = []
-        for idx, image in enumerate(images):
-            page_out = os.path.join(out_dir, f"p{idx:04d}")
-            os.makedirs(page_out, exist_ok=True)
-            result = model.infer(
-                tokenizer,
-                prompt="<image>document parsing.",
-                image_file=image,
-                output_path=page_out,
-                base_size=OCR_BASE_SIZE, image_size=OCR_IMAGE_SIZE, crop_mode=False,
-                max_length=OCR_MAX_LENGTH,
-                no_repeat_ngram_size=35, ngram_window=128,
-                save_results=True,
-            )
-            parts.append(result if isinstance(result, str) and result.strip()
-                         else read_ocr_output(page_out))
+        parts = [ocr_page(model, tokenizer, image, tmp) for image in images]
         text = "\n\n".join(p for p in parts if p)
-
-        text = strip_grounding(text or "")
         return text or None
 
 
