@@ -13,6 +13,8 @@ wheels/
 computer_index.db
 computer_index.db-wal
 computer_index.db-shm
+computer_index.db.bak
+*.db.bak
 
 # Generated report (contains private file paths)
 report.html
@@ -24,3 +26,6 @@ TODO.md
 
 # overnight pipeline logs
 overnight_*.log
+
+# throwaway diagnostic dumps
+ocr_spotcheck.md
