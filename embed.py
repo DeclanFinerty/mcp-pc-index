@@ -141,15 +141,16 @@ def build_index(conn) -> None:
     log.info("built vector index %s", INDEX_NAME)
 
 
-def search(conn, query: str, limit: int = 10) -> None:
-    """Embed a query and print the nearest chunks by cosine distance.
+def search(conn, query: str, limit: int = 10) -> list[dict]:
+    """Return the nearest chunks to a query as a list of result dicts.
 
     Uses the DiskANN index (vector_top_k) when it exists, else a full scan.
+    Each result has: file_id, filename, full_path, chunk_text, distance.
     """
     q = vec_literal(embed_text(query))
     if has_vector_index(conn):
         rows = conn.execute(
-            "SELECT tc.chunk_text, f.full_path, f.filename, "
+            "SELECT tc.file_id, f.filename, f.full_path, tc.chunk_text, "
             "       vector_distance_cos(tc.embedding, vector(?)) AS distance "
             f"FROM vector_top_k('{INDEX_NAME}', vector(?), ?) v "
             "JOIN text_chunks tc ON tc.id = v.id "
@@ -159,16 +160,26 @@ def search(conn, query: str, limit: int = 10) -> None:
         ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT tc.chunk_text, f.full_path, f.filename, "
+            "SELECT tc.file_id, f.filename, f.full_path, tc.chunk_text, "
             "       vector_distance_cos(tc.embedding, vector(?)) AS distance "
             "FROM text_chunks tc JOIN files f ON tc.file_id = f.id "
             "WHERE tc.embedding IS NOT NULL ORDER BY distance ASC LIMIT ?",
             (q, limit),
         ).fetchall()
+    return [
+        {"file_id": file_id, "filename": name, "full_path": path,
+         "chunk_text": text, "distance": distance}
+        for file_id, name, path, text, distance in rows
+    ]
+
+
+def print_search_results(query: str, results: list[dict]) -> None:
+    """Print search results in the terminal format."""
     print(f'\n=== "{query}" ===')
-    for text, path, name, distance in rows:
-        preview = " ".join(text.split())[:140]
-        print(f"  {distance:.4f}  {name}\n           {path}\n           {preview}")
+    for r in results:
+        preview = " ".join(r["chunk_text"].split())[:140]
+        print(f"  {r['distance']:.4f}  {r['filename']}\n"
+              f"           {r['full_path']}\n           {preview}")
 
 
 def print_stats(conn) -> None:
@@ -214,7 +225,7 @@ def main() -> None:
     if args.stats:
         print_stats(conn)
     elif args.search:
-        search(conn, args.search)
+        print_search_results(args.search, search(conn, args.search))
     elif args.build_index:
         build_index(conn)
     else:
