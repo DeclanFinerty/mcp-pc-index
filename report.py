@@ -12,6 +12,8 @@ from pathlib import Path
 
 import plotly.graph_objects as go
 
+import db_health
+
 CONFIG_PATH = Path(__file__).with_name("config.toml")
 DEFAULT_OUT = Path(__file__).with_name("report.html")
 
@@ -290,7 +292,114 @@ def section(title: str, body: str) -> str:
     return f'<section><h2>{title}</h2>{body}</section>'
 
 
-def build_html(run: dict, s: dict, figs: list[str], table_html: str) -> str:
+# --------------------------------------------------------------------------- #
+# Phase 2 health (extraction / chunk / embed / duplicates / split tables)
+# --------------------------------------------------------------------------- #
+def pipeline_cards(f: dict, dup_removable: int, split_files: int) -> str:
+    """Return the Phase 2 summary cards."""
+    return "".join([
+        card(f"{f['extracted']:,}", "Files extracted"),
+        card(f"{f['chunks']:,}", "Chunks"),
+        card(f"{f['embedded_chunks']:,}", "Chunks embedded"),
+        card(f"{f['skipped']:,}", "Skipped / failed"),
+        card(f"{dup_removable:,}", "Duplicate files"),
+        card(f"{split_files:,}", "Files w/ split tables"),
+    ])
+
+
+def per_type_table(rows: list[dict]) -> str:
+    """Return a per-extension extraction/chunk table (only types with content)."""
+    out = ['<table><thead><tr><th>ext</th><th class="r">files</th>'
+           '<th class="r">extracted</th><th class="r">chunked</th>'
+           '<th class="r">chunks</th><th class="r">avg tok</th></tr></thead><tbody>']
+    for r in rows:
+        if not r["extracted"] and not r["chunks"]:
+            continue
+        out.append(
+            f'<tr><td>{html.escape(str(r["ext"]))}</td>'
+            f'<td class="r">{r["files"]:,}</td><td class="r">{r["extracted"]:,}</td>'
+            f'<td class="r">{r["chunked"]:,}</td><td class="r">{r["chunks"]:,}</td>'
+            f'<td class="r">{r["avg_tokens"]:.0f}</td></tr>'
+        )
+    out.append("</tbody></table>")
+    return "\n".join(out)
+
+
+def outcomes_table(methods: list[tuple], skips: list[tuple]) -> str:
+    """Return a table of extraction methods and skip reasons with counts."""
+    out = ['<table><thead><tr><th>outcome</th><th class="r">files</th></tr></thead><tbody>']
+    for method, n in methods:
+        out.append(f'<tr><td>{html.escape(str(method))}</td><td class="r">{n:,}</td></tr>')
+    for reason, n in skips:
+        out.append(f'<tr><td class="dim">skipped: {html.escape(str(reason))}</td>'
+                   f'<td class="r">{n:,}</td></tr>')
+    out.append("</tbody></table>")
+    return "\n".join(out)
+
+
+def fig_tokens(buckets: list[tuple]) -> go.Figure:
+    """Bar chart of chunk counts by token-size bucket."""
+    fig = go.Figure(go.Bar(
+        x=[b for b, _ in buckets], y=[n for _, n in buckets], marker_color=ACCENT,
+        text=[f"{n:,}" for _, n in buckets], textposition="outside",
+        hovertemplate="%{x} tokens: %{y:,} chunks<extra></extra>",
+    ))
+    fig.update_xaxes(title_text="tokens per chunk", type="category")
+    return style(fig, 340)
+
+
+def duplicates_table(groups: list[list[tuple]], limit: int = 40) -> str:
+    """Return a table of duplicate content groups (copies + their paths)."""
+    out = ['<table><thead><tr><th class="r">copies</th><th>files</th></tr></thead><tbody>']
+    for g in groups[:limit]:
+        paths = "<br>".join(html.escape(truncate_path(p, 5)) for _, _, p in g)
+        out.append(f'<tr><td class="r">{len(g)}</td><td class="dim">{paths}</td></tr>')
+    if len(groups) > limit:
+        out.append(f'<tr><td class="r">…</td><td class="dim">and {len(groups) - limit} '
+                   f'more groups</td></tr>')
+    out.append("</tbody></table>")
+    return "\n".join(out)
+
+
+def split_tables_table(split: list[tuple]) -> str:
+    """Return a table of files whose tables split across chunk boundaries."""
+    by_file: dict = {}
+    for fid, name, _idx, _o, _c in split:
+        by_file.setdefault((fid, name), 0)
+        by_file[(fid, name)] += 1
+    out = ['<table><thead><tr><th>file</th><th class="r">chunks affected</th>'
+           '</tr></thead><tbody>']
+    for (_fid, name), n in sorted(by_file.items(), key=lambda x: -x[1]):
+        out.append(f'<tr><td>{html.escape(name)}</td><td class="r">{n}</td></tr>')
+    out.append("</tbody></table>")
+    return "\n".join(out)
+
+
+def build_phase2(conn, tokens_div: str) -> str:
+    """Assemble the Phase 2 health sections from db_health queries."""
+    f = db_health.pipeline_funnel(conn)
+    groups = db_health.duplicate_groups(conn)
+    split = db_health.split_tables(conn)
+    dup_removable = sum(len(g) - 1 for g in groups)
+    split_files = len({s[0] for s in split})
+    parts = [
+        '<section><h2 style="margin-top:34px">Phase 2 — extraction, chunks, embeddings</h2></section>',
+        f'<div class="cards">{pipeline_cards(f, dup_removable, split_files)}</div>',
+        section("Extraction &amp; chunk health by file type",
+                f'<div class="tablewrap">{per_type_table(db_health.per_type(conn))}</div>'),
+        section("Extraction outcomes",
+                f'<div class="tablewrap">{outcomes_table(db_health.extraction_methods(conn), db_health.skipped_reasons(conn))}</div>'),
+    ]
+    if tokens_div:
+        parts.append(section("Chunk size distribution (tokens per chunk)", tokens_div))
+    parts.append(section(f"Duplicate content groups ({len(groups)} groups, {dup_removable} removable)",
+                         f'<div class="tablewrap">{duplicates_table(groups)}</div>'))
+    parts.append(section(f"Tables split across chunks ({split_files} files, {len(split)} chunks)",
+                         f'<div class="tablewrap">{split_tables_table(split)}</div>'))
+    return "".join(parts)
+
+
+def build_html(run: dict, s: dict, figs: list[str], table_html: str, phase2_html: str) -> str:
     """Assemble the full report page from the summary, figures, and file table."""
     generated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     speed = f"{s['speed']:,.0f} files/sec" if s["speed"] else "n/a"
@@ -349,6 +458,7 @@ def build_html(run: dict, s: dict, figs: list[str], table_html: str) -> str:
   {section("File age by month", age)}
   {section("Top directories by file count", dirs)}
   {section("Largest files", f'<div class="tablewrap">{table_html}</div>')}
+  {phase2_html}
 </div>
 </body>
 </html>
@@ -379,16 +489,21 @@ def main() -> None:
         fig_age(age_by_month(conn, rid)),
         fig_top_dirs(top_dirs(conn, rid)),
     ]
+    token_stats = db_health.token_distribution(conn)
+    if token_stats.get("count"):
+        figures.append(fig_tokens(token_stats["buckets"]))
     table_html = files_table(largest_files(conn, rid))
-    conn.close()
 
     # First figure bundles plotly.js from CDN; the rest reuse it.
     divs = [
         f.to_html(full_html=False, include_plotlyjs=("cdn" if i == 0 else False))
         for i, f in enumerate(figures)
     ]
+    tokens_div = divs[5] if len(divs) > 5 else ""
+    phase2_html = build_phase2(conn, tokens_div)
+    conn.close()
 
-    args.out.write_text(build_html(run, s, divs, table_html))
+    args.out.write_text(build_html(run, s, divs[:5], table_html, phase2_html))
     print(f"Wrote {args.out} (run #{rid}, {s['total']:,} files)")
 
 
