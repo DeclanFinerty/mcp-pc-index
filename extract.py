@@ -49,10 +49,14 @@ CODE_EXTS = set(
     "swift zig nim toml yaml yml ini cfg conf makefile dockerfile cmake".split()
 )
 DOC_EXTS = set("md txt rst tex adoc org".split())
-DATA_EXTS = set("json xml html css scss sass less graphql proto svg csv tsv".split())
+DATA_EXTS = set("json xml html css scss sass less graphql proto svg csv tsv psv".split())
 DIRECT_READ_EXTS = CODE_EXTS | DOC_EXTS | DATA_EXTS
 # Only these data types are size-gated; the rest are always extracted.
-THRESHOLD_EXTS = {"csv", "tsv", "json", "xml"}
+THRESHOLD_EXTS = {"csv", "tsv", "psv", "json", "xml"}
+# Structured-data files skipped from the knowledge index: JSON always; CSV/TSV/PSV
+# only when they look tabular (see is_data_file).
+DATA_FILE_EXTS = {"json"}
+TABULAR_EXTS = {"csv", "tsv", "psv"}
 
 # Tier 3 structured-document extensions handled by dedicated parsers.
 STRUCTURED_EXTS = {"docx", "ipynb"}
@@ -126,6 +130,14 @@ def looks_tabular(text: str) -> bool:
     return False
 
 
+def is_data_file(ext: str | None, text: str) -> bool:
+    """True for structured-data files with no prose knowledge: JSON always, and
+    CSV/TSV/PSV that are consistently delimited (regardless of size)."""
+    if ext in DATA_FILE_EXTS:
+        return True
+    return ext in TABULAR_EXTS and looks_tabular(text)
+
+
 def extract_direct(path: str, ext: str, size_bytes: int) -> tuple[str | None, str | None, str | None]:
     """Return (text, method, skipped_reason) for one direct-read file."""
     if ext in THRESHOLD_EXTS and size_bytes > DATA_THRESHOLD_BYTES:
@@ -140,8 +152,8 @@ def extract_direct(path: str, ext: str, size_bytes: int) -> tuple[str | None, st
         return None, None, f"read_error: {e}"
     if is_binary(text):
         return None, None, "binary_detected"
-    if size_bytes > DATA_THRESHOLD_BYTES and looks_tabular(text):
-        return None, None, "data_file_tabular"
+    if is_data_file(ext, text):
+        return None, None, "data_file"
     return text, "direct_read", None
 
 
