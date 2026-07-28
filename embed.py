@@ -64,6 +64,16 @@ def embed_text(text: str) -> list[float]:
     return embed_batch([text])[0]
 
 
+# qwen3-embedding is asymmetric: queries carry a short instruction, documents do
+# not. Applied query-side only (in search), so it needs no document re-embed.
+QUERY_INSTRUCTION = "Given a search query, retrieve relevant passages that answer or relate to the query"
+
+
+def embed_query(query: str) -> list[float]:
+    """Embed a search query with the qwen3 instruction prefix (query-side only)."""
+    return embed_batch([f"Instruct: {QUERY_INSTRUCTION}\nQuery: {query}"])[0]
+
+
 def embed_batch(texts: list[str]) -> list[list[float]]:
     """Return embeddings for a list of texts in one ollama request."""
     resp = requests.post(OLLAMA_URL, json={"model": EMBED_MODEL, "input": texts}, timeout=300)
@@ -145,12 +155,12 @@ def search(conn, query: str, limit: int = 10) -> list[dict]:
     """Return the nearest chunks to a query as a list of result dicts.
 
     Uses the DiskANN index (vector_top_k) when it exists, else a full scan.
-    Each result has: file_id, filename, full_path, chunk_text, distance.
+    Each result has: file_id, chunk_index, filename, full_path, chunk_text, distance.
     """
-    q = vec_literal(embed_text(query))
+    q = vec_literal(embed_query(query))
     if has_vector_index(conn):
         rows = conn.execute(
-            "SELECT tc.file_id, f.filename, f.full_path, tc.chunk_text, "
+            "SELECT tc.file_id, tc.chunk_index, f.filename, f.full_path, tc.chunk_text, "
             "       vector_distance_cos(tc.embedding, vector(?)) AS distance "
             f"FROM vector_top_k('{INDEX_NAME}', vector(?), ?) v "
             "JOIN text_chunks tc ON tc.id = v.id "
@@ -160,16 +170,16 @@ def search(conn, query: str, limit: int = 10) -> list[dict]:
         ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT tc.file_id, f.filename, f.full_path, tc.chunk_text, "
+            "SELECT tc.file_id, tc.chunk_index, f.filename, f.full_path, tc.chunk_text, "
             "       vector_distance_cos(tc.embedding, vector(?)) AS distance "
             "FROM text_chunks tc JOIN files f ON tc.file_id = f.id "
             "WHERE tc.embedding IS NOT NULL ORDER BY distance ASC LIMIT ?",
             (q, limit),
         ).fetchall()
     return [
-        {"file_id": file_id, "filename": name, "full_path": path,
-         "chunk_text": text, "distance": distance}
-        for file_id, name, path, text, distance in rows
+        {"file_id": file_id, "chunk_index": chunk_index, "filename": name,
+         "full_path": path, "chunk_text": text, "distance": distance}
+        for file_id, chunk_index, name, path, text, distance in rows
     ]
 
 
